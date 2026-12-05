@@ -1,0 +1,248 @@
+#include <Arduino.h>
+#include <Servo.h>
+
+// ========================
+// Pin Definitions
+// ========================
+#define trigPin 3
+#define echoPin 2
+
+#define ENA 11   // PWM pin for Motor A
+#define IN1 10
+#define IN2 9
+#define IN3 8
+#define IN4 7
+#define ENB 6    // PWM pin for Motor B
+
+#define servoPin 5
+Servo myServo;
+const int MIN_PWM = 140;// Minimum PWM to overcome motor static friction
+// ========================
+// PID Parameters
+// ========================
+const float setPoint  = 20.0;   // Desired distance from obstacle (cm)
+const float tolerance = 1.0;    // Deadband tolerance (+/- 1 cm)
+
+float Kp = 6.0;                 // Proportional gain
+float Ki = 0.2;                 // Integral gain
+float Kd = 2.0;                 // Derivative gain
+
+const unsigned long sampleTime = 100; // Nominal sampling time (ms)
+
+// ========================
+// PID State Variables
+// ========================
+float integral      = 0.0;
+float previousError = 0.0;
+bool  firstReading  = true;
+
+unsigned long lastTime = 0;
+
+// Anti-Windup Limit
+const float integralMax = 100.0;
+
+// Ultrasonic Sensor Limits
+const float MAX_VALID_DIST = 250.0; // cm
+const float MIN_VALID_DIST = 2.0;   // cm
+
+// Smooth PWM Ramp Settings (increase PWM_STEP up to 40 for faster response)
+int currentPWM = 0;
+const int PWM_STEP = 30;
+
+// ========================
+// Setup
+// ========================
+void setup() {
+  Serial.begin(9600);
+
+  // Ultrasonic Sensor
+  pinMode(trigPin, OUTPUT);
+  pinMode(echoPin, INPUT);
+
+  // Motor Driver
+  pinMode(ENA, OUTPUT);
+  pinMode(IN1, OUTPUT);
+  pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT);
+  pinMode(IN4, OUTPUT);
+  pinMode(ENB, OUTPUT);
+
+  stopCar();
+
+  // Lock ultrasonic servo facing straight forward (90 degrees)
+  myServo.attach(servoPin);
+  myServo.write(90);
+  delay(500);
+
+  lastTime = millis();
+}
+
+// ========================
+// Main Loop
+// ========================
+void loop() {
+  unsigned long now = millis();
+  unsigned long elapsed = now - lastTime;
+
+  // Fixed Sampling Time (100 ms)
+  if (elapsed < sampleTime) {
+    return;
+  }
+
+  float dt = elapsed / 1000.0; // Convert ms to seconds
+  lastTime = now;
+
+  // Step 1: Read Distance
+  float actualDistance = readDistanceCM();
+
+  // Step 2: Handle Invalid Sensor Readings Safely
+  if (actualDistance < 0) {
+    stopCar();
+    integral      = 0.0;
+    previousError = 0.0;
+    firstReading  = true;
+
+    Serial.println("Setpoint:20.0,Distance:-1,Error:0,Output:0");
+    return;
+  }
+
+  // Step 3: Calculate Error (Actual - Desired)
+  float error = actualDistance - setPoint;
+
+  // Step 4: Deadband (+/- 1 cm around Setpoint)
+  if (abs(error) <= tolerance) {
+    stopCar();
+    integral      = 0.0;
+    previousError = error;
+    firstReading  = false;
+
+    printTelemetry(actualDistance, error, 0.0);
+    return;
+  }
+
+  // Step 5: Compute Derivative Safely (avoid startup derivative kick)
+  float derivative = 0.0;
+  if (firstReading) {
+    previousError = error;
+    firstReading  = false;
+  } else {
+    derivative = (error - previousError) / dt;
+  }
+
+  // Step 6: PID Calculations
+  float proportional   = Kp * error;
+  float derivativeTerm = Kd * derivative;
+
+  // Integral Term with Conditional Anti-Windup
+  float candidateIntegral = integral + error * dt;
+  candidateIntegral = constrain(candidateIntegral, -integralMax, integralMax);
+
+  float candidateOutput = proportional + (Ki * candidateIntegral) + derivativeTerm;
+
+  // Allow integral update only if output is not saturated, or if error reduces saturation
+  if (abs(candidateOutput) <= 255 ||
+      (candidateOutput > 255 && error < 0) ||
+      (candidateOutput < -255 && error > 0)) {
+    integral = candidateIntegral;
+  }
+
+  float integralTerm = Ki * integral;
+
+  // Total PID Output
+  float output = proportional + integralTerm + derivativeTerm;
+  previousError = error;
+
+  
+  // Step 7: Limit PWM Magnitude (MIN_PWM - 255)
+  int rawPWM = constrain((int)abs(output), 0, 255);
+  int targetPWM = (rawPWM > 0) ? map(rawPWM, 1, 255, MIN_PWM, 255) : 0;
+
+  // Step 8: Smooth PWM Ramp to Minimize Sudden Movements
+  if (targetPWM > currentPWM) {
+    currentPWM += PWM_STEP;
+    if (currentPWM > targetPWM) currentPWM = targetPWM;
+  } else if (targetPWM < currentPWM) {
+    currentPWM -= PWM_STEP;
+    if (currentPWM < targetPWM) currentPWM = targetPWM;
+  }
+
+  // Step 9: Apply Direction Based on Output Sign
+  if (output > 0) {
+    moveForward(currentPWM);
+  } else if (output < 0) {
+    moveBackward(currentPWM);
+  } else {
+    stopCar();
+  }
+
+  // Step 10: Serial Monitor / Serial Plotter Output
+  printTelemetry(actualDistance, error, output);
+}
+
+// ========================
+// Ultrasonic Sensor
+// ========================
+float readDistanceCM() {
+  digitalWrite(trigPin, LOW);
+  delayMicroseconds(2);
+  digitalWrite(trigPin, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(trigPin, LOW);
+
+  long duration = pulseIn(echoPin, HIGH, 25000);
+  if (duration == 0) {
+    return -1.0; // Timeout / no echo
+  }
+
+  float distance = (duration * 0.0343) / 2.0;
+  if (distance < MIN_VALID_DIST || distance > MAX_VALID_DIST) {
+    return -1.0; // Out of reliable range
+  }
+
+  return distance;
+}
+
+// ========================
+// Motor Control Functions
+// ========================
+void moveForward(int pwm) {
+  analogWrite(ENA, pwm);
+  analogWrite(ENB, pwm);
+  digitalWrite(IN1, HIGH);
+  digitalWrite(IN2, LOW);
+  digitalWrite(IN3, HIGH);
+  digitalWrite(IN4, LOW);
+}
+
+void moveBackward(int pwm) {
+  analogWrite(ENA, pwm);
+  analogWrite(ENB, pwm);
+  digitalWrite(IN1, LOW);
+  digitalWrite(IN2, HIGH);
+  digitalWrite(IN3, LOW);
+  digitalWrite(IN4, HIGH);
+}
+
+void stopCar() {
+  currentPWM = 0;
+  analogWrite(ENA, 0);
+  analogWrite(ENB, 0);
+  digitalWrite(IN1, LOW);
+  digitalWrite(IN2, LOW);
+  digitalWrite(IN3, LOW);
+  digitalWrite(IN4, LOW);
+}
+
+// ========================
+// Serial Telemetry
+// ========================
+void printTelemetry(float dist, float err, float out) {
+  Serial.print("Setpoint:");
+  Serial.print(setPoint);
+  Serial.print(",Distance:");
+  Serial.print(dist);
+  Serial.print(",Error:");
+  Serial.print(err);
+  Serial.print(",Output:");
+  Serial.println(out);
+}
